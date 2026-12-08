@@ -72,6 +72,38 @@ final class AppleRouteAdapterTests: XCTestCase {
             }
     }
 
+    func testRecoversAnchorInsideSimplifiedPolylineEdge() throws {
+        let middle = GeographicCoordinate(lat: 30.0005, lng: 120.0000)
+        let route = try AppleRouteProvider.convert(geometry: [a,b,c], distance: 208, duration: 40,
+            segments: [
+                .init(geometry: [a,middle], distance: 55.4, instruction: "出发"),
+                .init(geometry: [middle], distance: 55.4, instruction: "继续"),
+                .init(geometry: [b,c], distance: 97, instruction: "右转")
+            ], destination: .init(coordinate: c, kind: .break))
+        XCTAssertEqual(route.geometry, [a,b,c])
+        XCTAssertEqual(route.steps.count, 3)
+        XCTAssertEqual(route.steps[1].geometry.first!.lat, middle.lat, accuracy: 0.000001)
+        XCTAssertEqual(route.steps[1].geometry.last, b)
+    }
+
+    func testRecoversFinalShortStepWithArrivalAnchor() throws {
+        let route = try AppleRouteProvider.convert(geometry: [a,b,c], distance: 208, duration: 40,
+            segments: [
+                .init(geometry: [a,b], distance: 111, instruction: "出发"),
+                .init(geometry: [c], distance: 97, instruction: "进入目的地道路")
+            ], destination: .init(coordinate: c, kind: .break))
+        XCTAssertEqual(route.steps[1].geometry, [b,c])
+    }
+
+    func testRejectsUnrelatedSinglePointAnchor() {
+        let unrelated = GeographicCoordinate(lat: 30.003, lng: 120.003)
+        XCTAssertThrowsError(try AppleRouteProvider.convert(geometry: [a,b,c], distance: 208, duration: 40,
+            segments: [
+                .init(geometry: [a,b], distance: 111, instruction: "出发"),
+                .init(geometry: [unrelated], distance: 97, instruction: "未知")
+            ], destination: .init(coordinate: c, kind: .break)))
+    }
+
     func testRouteErrorsDifferentiateAppleAndAdapter() {
         let empty = AppleRouteProvider.AdapterError.noRoute.localizedDescription
         let conversion = AppleRouteProvider.AdapterError.conversionFailed(2, "测试").localizedDescription
