@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import MapKit
 import CoreLocation
 import Combine
@@ -13,11 +14,55 @@ struct MapKitFerrostarApp: App {
     }
 }
 
+// Use the location of the actual native map, not an independent GPS feed
+// that may use a different coordinate reference in mainland China.
+// No hard-coded China offset or invented coordinate conversion.
+final class MapKitLocationProvider: NSObject, LocationProviding {
+    weak var delegate: LocationManagingDelegate?
+    private let permission = CLLocationManager()
+    private weak var map: MKMapView?
+    private var updating = false
+    @Published private(set) var lastLocation: FerrostarCoreFFI.UserLocation?
+    var lastHeading: Heading? { nil }
+    var authorizationStatus: CLAuthorizationStatus { permission.authorizationStatus }
+
+    func attach(_ map: MKMapView) {
+        self.map = map
+        map.showsUserLocation = true
+    }
+
+    func startUpdating() {
+        updating = true
+        if authorizationStatus == .notDetermined {
+            permission.requestWhenInUseAuthorization()
+        }
+        map?.showsUserLocation = true
+        if let user = map?.userLocation { accept(user) }
+    }
+
+    func stopUpdating() { updating = false }
+
+    func accept(_ user: MKUserLocation) {
+        guard updating, let fix = user.location,
+              CLLocationCoordinate2DIsValid(user.coordinate),
+              fix.horizontalAccuracy >= 0, fix.horizontalAccuracy <= 100,
+              abs(fix.timestamp.timeIntervalSinceNow) <= 20 else { return }
+        let raw = fix.userLocation
+        let mapped = FerrostarCoreFFI.UserLocation(
+            coordinates: GeographicCoordinate(cl: user.coordinate),
+            horizontalAccuracy: raw.horizontalAccuracy,
+            courseOverGround: raw.courseOverGround, timestamp: raw.timestamp, speed: raw.speed)
+        if lastLocation == mapped { return }
+        lastLocation = mapped
+        delegate?.locationManager(self, didUpdateLocations: [mapped])
+    }
+}
+
 // This host only binds Apple UI/location/search to the upstream navigation SDK.
 // It intentionally does not implement navigation algorithms.
 @MainActor
 final class CompatibilityModel: ObservableObject {
-    let location: CoreLocationProvider
+    let location: MapKitLocationProvider
     let core: FerrostarCore
     @Published var fix: FerrostarCoreFFI.UserLocation?
     @Published var state: NavigationState?
@@ -31,7 +76,7 @@ final class CompatibilityModel: ObservableObject {
     private var subscriptions = Set<AnyCancellable>()
 
     init() {
-        let location = CoreLocationProvider(activityType: .automotiveNavigation, allowBackgroundLocationUpdates: true)
+        let location = MapKitLocationProvider()
         self.location = location
         core = FerrostarCore(
             customRouteProvider: AppleRouteProvider(),
@@ -68,6 +113,12 @@ final class CompatibilityModel: ObservableObject {
         return false
     }
 
+    var usableFix: FerrostarCoreFFI.UserLocation? {
+        guard let fix = location.lastLocation, fix.horizontalAccuracy >= 0, fix.horizontalAccuracy <= 50,
+              abs(fix.timestamp.timeIntervalSinceNow) <= 15 else { return nil }
+        return fix
+    }
+
     func search(_ query: String) async {
         guard !busy, !navigating, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         busy = true
@@ -78,7 +129,7 @@ final class CompatibilityModel: ObservableObject {
             let request = MKLocalSearch.Request()
             request.naturalLanguageQuery = query
             request.resultTypes = [.address, .pointOfInterest]
-            if let fix {
+            if let fix = usableFix {
                 request.region = MKCoordinateRegion(center: fix.coordinates.clLocationCoordinate2D,
                     latitudinalMeters: 50000, longitudinalMeters: 50000)
             }
@@ -91,8 +142,8 @@ final class CompatibilityModel: ObservableObject {
 
     func plan(to item: MKMapItem) async {
         guard !busy, !navigating else { return }
-        guard let fix, fix.horizontalAccuracy >= 0 else {
-            error = "尚未获得有效定位，请允许位置权限。"
+        guard let fix = usableFix else {
+            error = "尚未获得新鲜、准确的苹果地图定位，请检查位置权限或稍后重试。"
             return
         }
         busy = true
@@ -113,7 +164,17 @@ final class CompatibilityModel: ObservableObject {
     }
 
     func start() {
-        guard let preview, let fix else { return }
+        guard let preview else { return }
+        guard let fix = usableFix, let origin = preview.geometry.first else {
+            error = "定位已过期，请重新规划路线。"
+            return
+        }
+        let gap = CLLocation(latitude: fix.coordinates.lat, longitude: fix.coordinates.lng)
+            .distance(from: CLLocation(latitude: origin.lat, longitude: origin.lng))
+        guard gap <= max(100, fix.horizontalAccuracy * 2) else {
+            error = "当前位置与路线起点相差约 \(Int(gap.rounded())) 米，请重新规划路线。"
+            return
+        }
         do {
             try core.startNavigation(route: preview, userLocation: fix)
             self.preview = nil
@@ -132,30 +193,16 @@ final class CompatibilityModel: ObservableObject {
 
 struct CompatibilityView: View {
     @StateObject private var model = CompatibilityModel()
-    @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var query = ""
     @State private var showResults = false
     @State private var instructionsExpanded = false
     @State private var instructionsSize = CGSize.zero
 
     var body: some View {
-        Map(position: $camera) {
-            UserAnnotation()
-            if let route = model.displayRoute, route.geometry.count >= 2 {
-                MapPolyline(coordinates: route.geometry.map(\.clLocationCoordinate2D))
-                    .stroke(.blue, lineWidth: 7)
-            }
-            if let destination = model.destination {
-                Marker(destination.name ?? "目的地", coordinate: destination.placemark.coordinate)
-            }
-            if model.navigating, let user = model.state?.preferredUserLocation {
-                Annotation("导航位置", coordinate: user.coordinates.clLocationCoordinate2D) {
-                    Image(systemName: "location.north.circle.fill").font(.title).foregroundStyle(.blue)
-                }
-            }
-        }
-        .mapStyle(.standard(elevation: .realistic, showsTraffic: true))
-        .mapControls { MapCompass(); MapUserLocationButton(); MapScaleView() }
+        NativeMapView(provider: model.location, geometry: model.displayRoute?.geometry ?? [],
+            destination: model.destination, navigating: model.navigating,
+            previewing: model.preview != nil,
+            navigationLocation: model.state?.preferredUserLocation)
         .safeAreaInset(edge: .top) {
             VStack(spacing: 8) {
                 if let state = model.state, state.isNavigating {
@@ -227,22 +274,169 @@ struct CompatibilityView: View {
             Button("确定") { model.error = nil }
         } message: { Text(model.error ?? "") }
         .onAppear { model.location.startUpdating() }
-        .onChange(of: model.preview) { _, route in
-            guard let route else { return }
-            let points = route.geometry.map(\.clLocationCoordinate2D)
-            let line = MKPolyline(coordinates: points, count: points.count)
-            camera = .rect(line.boundingMapRect.insetBy(dx: -line.boundingMapRect.size.width * 0.18 - 400,
-                                                        dy: -line.boundingMapRect.size.height * 0.18 - 400))
-        }
-        .onChange(of: model.state?.isNavigating) { _, navigating in
-            if navigating == true { camera = .userLocation(followsHeading: true, fallback: .automatic) }
-        }
+
     }
 
     private func search() {
         Task {
             await model.search(query)
             if !model.results.isEmpty { showResults = true }
+        }
+    }
+}
+
+
+// Native MapKit map and its own location callback share one coordinate basis.
+// Keep the existing SwiftUI search, instructions and progress panels unchanged.
+struct NativeMapView: UIViewRepresentable {
+    let provider: MapKitLocationProvider
+    let geometry: [GeographicCoordinate]
+    let destination: MKMapItem?
+    let navigating: Bool
+    let previewing: Bool
+    let navigationLocation: FerrostarCoreFFI.UserLocation?
+
+    func makeCoordinator() -> Coordinator { Coordinator(provider: provider) }
+
+    func makeUIView(context: Context) -> MKMapView {
+        let map = MKMapView()
+        map.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .realistic)
+        map.showsTraffic = true
+        map.showsCompass = false
+        map.showsScale = false
+        map.delegate = context.coordinator
+        provider.attach(map)
+
+        let tracking = MKUserTrackingButton(mapView: map)
+        let compass = MKCompassButton(mapView: map)
+        compass.compassVisibility = .visible
+        let scale = MKScaleView(mapView: map)
+        scale.scaleVisibility = .adaptive
+        let controls = UIStackView(arrangedSubviews: [tracking, compass])
+        controls.axis = .vertical
+        controls.spacing = 12
+        controls.alignment = .trailing
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        scale.translatesAutoresizingMaskIntoConstraints = false
+        map.addSubview(controls)
+        map.addSubview(scale)
+        NSLayoutConstraint.activate([
+            controls.trailingAnchor.constraint(equalTo: map.safeAreaLayoutGuide.trailingAnchor, constant: -10),
+            controls.topAnchor.constraint(equalTo: map.safeAreaLayoutGuide.topAnchor, constant: 12),
+            scale.leadingAnchor.constraint(equalTo: map.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            scale.bottomAnchor.constraint(equalTo: map.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+        ])
+        map.setUserTrackingMode(.follow, animated: false)
+        return map
+    }
+
+    func updateUIView(_ map: MKMapView, context: Context) {
+        let c = context.coordinator
+        let routeChanged = c.geometry != geometry
+        if routeChanged {
+            if let overlay = c.overlay { map.removeOverlay(overlay) }
+            c.overlay = nil
+            c.geometry = geometry
+            if geometry.count >= 2 {
+                let points = geometry.map(\.clLocationCoordinate2D)
+                let line = MKPolyline(coordinates: points, count: points.count)
+                c.overlay = line
+                map.addOverlay(line, level: .aboveRoads)
+            }
+        }
+        let destCoordinate = destination.map { GeographicCoordinate(cl: $0.placemark.coordinate) }
+        if c.destinationCoordinate != destCoordinate || c.destinationName != destination?.name {
+            if let pin = c.destination { map.removeAnnotation(pin) }
+            c.destination = nil
+            c.destinationCoordinate = destCoordinate
+            c.destinationName = destination?.name
+            if let item = destination {
+                let pin = MKPointAnnotation()
+                pin.title = item.name ?? "目的地"
+                pin.coordinate = item.placemark.coordinate
+                c.destination = pin
+                map.addAnnotation(pin)
+            }
+        }
+
+        // Do not display a misleading snapped position far from the map's own fix.
+        let native = provider.lastLocation
+        let safeNavigationLocation = navigationLocation.flatMap { candidate -> FerrostarCoreFFI.UserLocation? in
+            guard navigating, let native,
+                  abs(native.timestamp.timeIntervalSinceNow) <= 15 else { return nil }
+            let gap = CLLocation(latitude: native.coordinates.lat, longitude: native.coordinates.lng)
+                .distance(from: CLLocation(latitude: candidate.coordinates.lat, longitude: candidate.coordinates.lng))
+            return gap <= max(50, native.horizontalAccuracy) ? candidate : nil
+        }
+        if let location = safeNavigationLocation {
+            let pin = c.navigation ?? NavigationPin()
+            pin.coordinate = location.coordinates.clLocationCoordinate2D
+            if c.navigation == nil {
+                pin.title = "导航位置"
+                c.navigation = pin
+                map.addAnnotation(pin)
+            }
+        } else if let pin = c.navigation {
+            map.removeAnnotation(pin)
+            c.navigation = nil
+        }
+
+        if navigating && !c.wasNavigating {
+            map.setUserTrackingMode(.followWithHeading, animated: true)
+        } else if previewing && (routeChanged || !c.wasPreviewing), let overlay = c.overlay {
+            map.setUserTrackingMode(.none, animated: false)
+            map.setVisibleMapRect(overlay.boundingMapRect,
+                edgePadding: UIEdgeInsets(top: 60, left: 35, bottom: 60, right: 35), animated: true)
+        } else if !navigating && c.wasNavigating {
+            map.setUserTrackingMode(.follow, animated: true)
+        }
+        c.wasNavigating = navigating
+        c.wasPreviewing = previewing
+    }
+
+    final class NavigationPin: MKPointAnnotation {}
+
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        let provider: MapKitLocationProvider
+        var geometry: [GeographicCoordinate] = []
+        var overlay: MKPolyline?
+        var destination: MKPointAnnotation?
+        var destinationCoordinate: GeographicCoordinate?
+        var destinationName: String?
+        var navigation: NavigationPin?
+        var wasNavigating = false
+        var wasPreviewing = false
+
+        init(provider: MapKitLocationProvider) { self.provider = provider }
+
+        func mapView(_ mapView: MKMapView, didUpdate userLocation: MKUserLocation) {
+            provider.accept(userLocation)
+        }
+
+        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            guard let line = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
+            let renderer = MKPolylineRenderer(polyline: line)
+            renderer.strokeColor = .systemBlue
+            renderer.lineWidth = 7
+            return renderer
+        }
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if annotation is MKUserLocation { return nil }
+            if annotation is NavigationPin {
+                let view = mapView.dequeueReusableAnnotationView(withIdentifier: "navigation") ??
+                    MKAnnotationView(annotation: annotation, reuseIdentifier: "navigation")
+                view.annotation = annotation
+                let icon = UIImage(systemName: "location.north.circle.fill",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 30))
+                view.image = icon?.withTintColor(.systemBlue, renderingMode: .alwaysOriginal)
+                return view
+            }
+            let view = mapView.dequeueReusableAnnotationView(withIdentifier: "destination") as? MKMarkerAnnotationView ??
+                MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: "destination")
+            view.annotation = annotation
+            view.canShowCallout = true
+            return view
         }
     }
 }
