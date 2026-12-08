@@ -105,3 +105,54 @@ assert {x["source"] for x in layers if "source" in x} == set(themes)
 assert len({x["id"] for x in layers})==len(layers)
 assert "label-water-line" in {x["id"] for x in layers}
 print(f"Overture style: {release}, {len(sources)} sources, {len(layers)} layers; original routing and navigation unchanged")
+
+
+# Make the experiment unmistakable, including after re-signing with a reused app ID.
+edit("Config/Base.xcconfig", "CURRENT_PROJECT_VERSION = 1", "CURRENT_PROJECT_VERSION = 2")
+edit("App/Resources/Info.plist", "<string>CarMaps Overture</string>", "<string>Overture MapX</string>")
+edit("App/Sources/Styles/MapPackStore.swift", 'private static let selectedKey = "selectedMapPack"', 'private static let selectedKey = "overtureExperimentV2SelectedPack"')
+edit("App/Sources/Styles/MapPackStore.swift", "        let user = MapPackLoader.loadAll(in: Self.userPacksDirectory, origin: .user)", """        // The experiment must expose its real data pack, even if directory enumeration misses it.
+        if !all.contains(where: { $0.id == Self.defaultPackID }),
+           let root = Bundle.main.resourceURL {
+            let directory = root.appendingPathComponent("MapPacks/overture-test", isDirectory: true)
+            do {
+                all.insert(try MapPackLoader.load(packDirectory: directory, origin: .bundled), at: 0)
+            } catch {
+                errors.append(error)
+            }
+        }
+        if let index = all.firstIndex(where: { $0.id == Self.defaultPackID }) {
+            all.insert(all.remove(at: index), at: 0)
+        }
+        let user = MapPackLoader.loadAll(in: Self.userPacksDirectory, origin: .user)""")
+edit("App/Sources/Styles/MapPackStore.swift", "        packs.first { $0.id == selectedID } ?? packs.first", "        packs.first { $0.id == selectedID } ?? packs.first { $0.id == Self.defaultPackID }")
+edit("App/Sources/Styles/StylePickerView.swift", '                    section("Included maps", packs.bundled)', """                    Text("Overture MapX · Build 2")
+                        .font(.caption.bold())
+                        .accessibilityIdentifier("overtureBuildMarker")
+                    if !packs.bundled.contains(where: { $0.id == "overture-test" }) {
+                        Text("Overture map pack failed to load")
+                            .foregroundStyle(.red)
+                        ForEach(Array(packs.loadErrors.enumerated()), id: \\.offset) { entry in
+                            Text(entry.element).font(.caption)
+                        }
+                    }
+                    section("Included maps", packs.bundled)""")
+# Show actual selection, not a hardcoded source badge claiming successful tile rendering.
+edit("App/Sources/Map/MapScreen.swift", "            .overlay(alignment: .bottom) { bottomPanel }", """            .overlay(alignment: .bottom) { bottomPanel }
+            .overlay(alignment: .bottomLeading) {
+                if !navigation.isNavigating {
+                    Text(packs.selected.map { "Selected: " + $0.pack.name } ?? "Map pack unavailable")
+                        .font(.caption2)
+                        .padding(5)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.leading, 8)
+                        .padding(.bottom, 24)
+                        .accessibilityIdentifier("activeMapPack")
+                }
+            }""")
+edit("AppUITests/CarMapsUITests.swift", '        XCTAssertTrue(app.staticTexts["Neon City"].waitForExistence(timeout: 5))\n        XCTAssertTrue(app.staticTexts["Blocky"].exists)', '''        XCTAssertTrue(app.staticTexts["overtureBuildMarker"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Overture Test"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Blocky"].exists)
+        app.buttons["Done"].tap()
+        XCTAssertEqual(app.staticTexts["activeMapPack"].label, "Selected: Overture Test")''')
+print("Build 2: explicit experiment identity, independent selection preference, load diagnostics, launch smoke test")
