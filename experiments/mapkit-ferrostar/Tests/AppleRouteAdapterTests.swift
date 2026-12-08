@@ -39,6 +39,48 @@ final class AppleRouteAdapterTests: XCTestCase {
             destination: .init(coordinate: c, kind: .break)))
     }
 
+    func testRecoversSinglePointStepFromActualRoute() throws {
+        let route = try AppleRouteProvider.convert(geometry: [a,b,c], distance: 208, duration: 40,
+            segments: [
+                .init(geometry: [a], distance: 111, instruction: "沿道路行驶"),
+                .init(geometry: [b,c], distance: 97, instruction: "右转"),
+                .init(geometry: [c], distance: 0, instruction: "到达目的地")
+            ], destination: .init(coordinate: c, kind: .break))
+        XCTAssertEqual(route.steps[0].geometry, [a,b])
+        XCTAssertEqual(route.steps[1].geometry, [b,c])
+        XCTAssertEqual(route.steps[0].visualInstructions.first?.primaryContent.text, "右转")
+        XCTAssertEqual(route.geometry, [a,b,c])
+    }
+
+    func testRecoversDuplicatePointsInFinalStep() throws {
+        let route = try AppleRouteProvider.convert(geometry: [a,b,c], distance: 208, duration: 40,
+            segments: [
+                .init(geometry: [a,b], distance: 111, instruction: "沿道路行驶"),
+                .init(geometry: [b,b], distance: 97, instruction: "右转")
+            ], destination: .init(coordinate: c, kind: .break))
+        XCTAssertEqual(route.steps[1].geometry, [b,c])
+        XCTAssertEqual(route.steps[1].visualInstructions.first?.primaryContent.maneuverType, .arrive)
+    }
+
+    func testDoesNotInventPathForInconsistentAnchors() {
+        XCTAssertThrowsError(try AppleRouteProvider.convert(geometry: [a,b,c], distance: 208, duration: 40,
+            segments: [
+                .init(geometry: [a], distance: 500, instruction: "沿道路行驶"),
+                .init(geometry: [b,c], distance: 97, instruction: "右转")
+            ], destination: .init(coordinate: c, kind: .break))) { error in
+                XCTAssertTrue(error.localizedDescription.contains("无法从苹果总路线恢复完整分段"))
+            }
+    }
+
+    func testRouteErrorsDifferentiateAppleAndAdapter() {
+        let empty = AppleRouteProvider.AdapterError.noRoute.localizedDescription
+        let conversion = AppleRouteProvider.AdapterError.conversionFailed(2, "测试").localizedDescription
+        let request = AppleRouteProvider.AdapterError.appleRequestFailed("MKErrorDomain (5)").localizedDescription
+        XCTAssertTrue(empty.contains("0 条"))
+        XCTAssertTrue(conversion.contains("已返回 2 条"))
+        XCTAssertTrue(request.contains("MKErrorDomain (5)"))
+    }
+
     @MainActor
     func testAdaptedRouteStartsRealFerrostarCore() throws {
         let route = try fixture()
