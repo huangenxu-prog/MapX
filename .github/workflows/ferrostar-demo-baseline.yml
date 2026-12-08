@@ -1,0 +1,65 @@
+name: Ferrostar official iOS demo baseline
+on:
+  push:
+    branches: ['experiment/ferrostar-demo-baseline']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout current official Ferrostar demo
+        uses: actions/checkout@v4
+        with:
+          repository: stadiamaps/ferrostar
+          ref: 6cc78d606060170af4bbe615aeabfd619eaeff40
+          path: upstream
+          persist-credentials: false
+      - name: Prepare required placeholder API configuration
+        working-directory: upstream/apple/DemoApp
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import plistlib
+          with open("API-Keys.plist", "wb") as f:
+              plistlib.dump({"STADIAMAPS_API_KEY": "00000000-0000-0000-0000-000000000000"}, f)
+          PY
+          plutil -lint API-Keys.plist
+          xcodebuild -version
+      - name: Compile official native iPhone app and widget
+        working-directory: upstream/apple/DemoApp
+        run: |
+          set -euo pipefail
+          xcodebuild -project 'Ferrostar Demo.xcodeproj' -scheme 'iOS Demo' \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/FerrostarDevice" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build \
+            2>&1 | tee "$RUNNER_TEMP/ferrostar-device.log"
+          APP="$RUNNER_TEMP/FerrostarDevice/Build/Products/Release-iphoneos/Ferrostar Demo.app"
+          test -d "$APP"
+          plutil -lint "$APP/Info.plist" "$APP/API-Keys.plist"
+          test -d "$APP/PlugIns/Ferrostar Demo WidgetsExtension.appex"
+          EXE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          file "$APP/$EXE"
+          mkdir -p "$RUNNER_TEMP/FerrostarPackage/Payload"
+          ditto "$APP" "$RUNNER_TEMP/FerrostarPackage/Payload/Ferrostar Demo.app"
+          (cd "$RUNNER_TEMP/FerrostarPackage" && zip -qry "$GITHUB_WORKSPACE/Ferrostar-Demo-unsigned.ipa" Payload)
+          unzip -tq "$GITHUB_WORKSPACE/Ferrostar-Demo-unsigned.ipa"
+      - name: Upload unsigned IPA (placeholder API key only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ferrostar-Demo-unsigned
+          path: Ferrostar-Demo-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ferrostar-Demo-build-log
+          path: ${{ runner.temp }}/ferrostar-device.log
+          if-no-files-found: ignore
+          retention-days: 14
