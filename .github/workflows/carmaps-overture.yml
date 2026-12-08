@@ -1,0 +1,134 @@
+name: CarMaps Overture native map experiment
+on:
+  push:
+    branches: ['experiment/carmaps-overture']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout experiment scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout unmodified upstream
+        uses: actions/checkout@v4
+        with:
+          repository: Sismo2003/CarMaps
+          ref: 219e8e554bc9a16e9864dadd2cd8da723936e56c
+          path: upstream
+          persist-credentials: false
+      - name: Apply minimal OSRM URL compatibility fix
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Packages/CarMapsKit/Sources/CarMapsKit/Routing/OSRMClient.swift")
+          s = p.read_text()
+          old = 'baseURL.appendingPathComponent("route/v1/\\(profile)/\\(coords)")'
+          new = 'baseURL.appendingPathComponent("route/v1/\\(profile)")'
+          assert s.count(old) == 1, "Unexpected upstream URL construction"
+          s = s.replace(old, new)
+          anchor = "        components.queryItems = ["
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '        components.percentEncodedPath += "/" + coords\n' + anchor)
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff -- Packages/CarMapsKit/Sources/CarMapsKit/Routing/OSRMClient.swift
+      - name: Apply Overture native map pack
+        run: python3 experiments/carmaps-overture/apply.py upstream
+      - name: Probe official archive range access
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          for theme in base transportation buildings divisions places; do
+            curl -fLsS --max-time 30 --max-filesize 127 -H 'Range: bytes=0-126' "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-11-18.0/$theme.pmtiles" -o "$RUNNER_TEMP/$theme.header"
+            python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); assert len(b)==127 and b[:7]==b"PMTiles" and b[7]==3; print(sys.argv[1], "PMTiles v3 header OK")' "$RUNNER_TEMP/$theme.header"
+          done
+      - name: Generate original Xcode project
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned native iPhone app
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          xcodebuild -project CarMaps.xcodeproj -scheme CarMaps \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/CarMapsDevice" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build \
+            2>&1 | tee "$RUNNER_TEMP/carmaps-device.log"
+          APP="$RUNNER_TEMP/CarMapsDevice/Build/Products/Release-iphoneos/CarMaps.app"
+          test -d "$APP"
+          test -f "$APP/MapPacks/overture-test/style.json"
+          test -f "$APP/MapPacks/overture-test/pack.json"
+          plutil -lint "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          file "$APP/CarMaps"
+          mkdir -p "$RUNNER_TEMP/CarMapsPackage/Payload"
+          ditto "$APP" "$RUNNER_TEMP/CarMapsPackage/Payload/CarMaps.app"
+          (cd "$RUNNER_TEMP/CarMapsPackage" && zip -qry "$GITHUB_WORKSPACE/CarMaps-Overture-unsigned.ipa" Payload)
+          unzip -tq "$GITHUB_WORKSPACE/CarMaps-Overture-unsigned.ipa"
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarMaps-Overture-unsigned
+          path: CarMaps-Overture-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload device build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarMaps-device-build-log
+          path: ${{ runner.temp }}/carmaps-device.log
+          if-no-files-found: ignore
+          retention-days: 14
+  core-tests:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout experiment scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Sismo2003/CarMaps
+          ref: 219e8e554bc9a16e9864dadd2cd8da723936e56c
+          path: upstream
+          persist-credentials: false
+      - name: Apply minimal OSRM URL compatibility fix
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Packages/CarMapsKit/Sources/CarMapsKit/Routing/OSRMClient.swift")
+          s = p.read_text()
+          old = 'baseURL.appendingPathComponent("route/v1/\\(profile)/\\(coords)")'
+          new = 'baseURL.appendingPathComponent("route/v1/\\(profile)")'
+          assert s.count(old) == 1, "Unexpected upstream URL construction"
+          s = s.replace(old, new)
+          anchor = "        components.queryItems = ["
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '        components.percentEncodedPath += "/" + coords\n' + anchor)
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff -- Packages/CarMapsKit/Sources/CarMapsKit/Routing/OSRMClient.swift
+      - name: Apply Overture native map pack
+        run: python3 experiments/carmaps-overture/apply.py upstream
+      - name: Run upstream core tests and validate map packs
+        working-directory: upstream
+        run: |
+          ./scripts/test-kit.sh
+          make validate-packs
