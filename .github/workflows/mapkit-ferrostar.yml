@@ -1,0 +1,86 @@
+name: MapKit and Ferrostar compatibility
+on:
+  push:
+    branches: ['experiment/mapkit-ferrostar']
+    paths:
+      - 'experiments/mapkit-ferrostar/**'
+      - '.github/workflows/mapkit-ferrostar.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mapkit-ferrostar
+  cancel-in-progress: true
+jobs:
+  compatibility:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: experiments/mapkit-ferrostar
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned unmodified Ferrostar upstream
+        uses: actions/checkout@v4
+        with:
+          repository: stadiamaps/ferrostar
+          ref: 6cc78d606060170af4bbe615aeabfd619eaeff40
+          path: experiments/mapkit-ferrostar/upstream
+          persist-credentials: false
+      - name: Verify source and generate project
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream rev-parse HEAD)" = 6cc78d606060170af4bbe615aeabfd619eaeff40
+          test -z "$(git -C upstream status --porcelain)"
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+      - name: Test adapter and real Ferrostar session on simulator
+        run: |
+          set -euo pipefail
+          DEVICE="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for runtime,items in reversed(list(d.items())) if "iOS" in runtime for x in items if x["name"].startswith("iPhone")))')"
+          xcrun simctl boot "$DEVICE" || true
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcodebuild -project MapKitFerrostar.xcodeproj -scheme MapKitFerrostar \
+            -configuration Debug -destination "platform=iOS Simulator,id=$DEVICE" \
+            -derivedDataPath "$RUNNER_TEMP/MapKitFerrostarSimulator" \
+            -parallel-testing-enabled NO \
+            -only-testing:CompatibilityTests \
+            -resultBundlePath "$RUNNER_TEMP/MapKitFerrostarTests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test 2>&1 | tee "$RUNNER_TEMP/mapkit-ferrostar-test.log"
+      - name: Build unsigned iPhone IPA
+        run: |
+          set -euo pipefail
+          xcodebuild -project MapKitFerrostar.xcodeproj -scheme MapKitFerrostar \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/MapKitFerrostarDevice" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build \
+            2>&1 | tee "$RUNNER_TEMP/mapkit-ferrostar-device.log"
+          APP="$RUNNER_TEMP/MapKitFerrostarDevice/Build/Products/Release-iphoneos/MapKitFerrostar.app"
+          test -f "$APP/MapKitFerrostar"
+          plutil -lint "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes' "$APP/Info.plist"
+          mkdir -p "$RUNNER_TEMP/MapKitFerrostarPackage/Payload"
+          ditto "$APP" "$RUNNER_TEMP/MapKitFerrostarPackage/Payload/MapKitFerrostar.app"
+          (cd "$RUNNER_TEMP/MapKitFerrostarPackage" && zip -qry "$GITHUB_WORKSPACE/MapX-Ferrostar-MapKit-unsigned.ipa" Payload)
+          unzip -tq "$GITHUB_WORKSPACE/MapX-Ferrostar-MapKit-unsigned.ipa"
+      - name: Upload compatibility IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MapX-Ferrostar-MapKit-unsigned
+          path: MapX-Ferrostar-MapKit-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MapKit-Ferrostar-verification-logs
+          path: |
+            ${{ runner.temp }}/mapkit-ferrostar-test.log
+            ${{ runner.temp }}/mapkit-ferrostar-device.log
+          if-no-files-found: ignore
+          retention-days: 14
