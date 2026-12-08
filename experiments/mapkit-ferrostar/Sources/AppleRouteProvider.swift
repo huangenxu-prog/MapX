@@ -63,7 +63,7 @@ struct AppleRouteProvider: CustomRouteProvider {
             }
         }
         guard !routes.isEmpty else {
-            throw AdapterError.conversionFailed(response.routes.count, failures.prefix(2).joined(separator: "\n"))
+            throw AdapterError.conversionFailed(response.routes.count, failures.prefix(3).joined(separator: "\n"))
         }
         return routes
     }
@@ -106,55 +106,102 @@ struct AppleRouteProvider: CustomRouteProvider {
         // For normal Apple steps keep their own geometry. Reconstruct only deficient steps.
         if clean.allSatisfy({ $0.geometry.count >= 2 }) { return clean }
 
-        // Match anchors in forward order. Require proximity to the source geometry
-        // and consistency with the reported step distance to avoid selecting a later loop.
-        var cursor = 0
+        // Apple may simplify the complete polyline differently from individual steps.
+        // Match to points ON its segments, not merely to existing vertices. An
+        // isolated degenerate step is bounded by adjacent real step endpoints.
+        struct Position {
+            let edge: Int
+            let point: GeographicCoordinate
+            let along: Double
+            let offset: Double
+        }
+        let points = full.map { MKMapPoint($0.clLocationCoordinate2D) }
+        var cumulative = [0.0]
+        for i in 1..<full.count {
+            cumulative.append(cumulative[i - 1] + meters(full[i - 1], full[i]))
+        }
+        func positions(_ anchor: GeographicCoordinate) -> [Position] {
+            let target = MKMapPoint(anchor.clLocationCoordinate2D)
+            var result: [Position] = []
+            for i in 0..<(points.count - 1) {
+                let a = points[i], b = points[i + 1]
+                let dx = b.x - a.x, dy = b.y - a.y
+                let denominator = dx * dx + dy * dy
+                guard denominator > 0 else { continue }
+                let t = max(0, min(1, ((target.x - a.x) * dx + (target.y - a.y) * dy) / denominator))
+                let projected: GeographicCoordinate
+                if t == 0 { projected = full[i] }
+                else if t == 1 { projected = full[i + 1] }
+                else {
+                    projected = GeographicCoordinate(cl: MKMapPoint(x: a.x + t * dx, y: a.y + t * dy).coordinate)
+                }
+                let offset = meters(projected, anchor)
+                if offset <= 15 {
+                    result.append(Position(edge: i, point: projected,
+                        along: cumulative[i] + t * (cumulative[i + 1] - cumulative[i]), offset: offset))
+                }
+            }
+            return result
+        }
         var output: [Segment] = []
+        var minimumAlong = 0.0
         for (i, step) in clean.enumerated() {
             if step.geometry.count >= 2 {
                 output.append(step)
+                // Update the lower bound only when the end is unambiguous.
                 if let last = step.geometry.last {
-                    let candidates = (cursor..<full.count).filter { meters(full[$0], last) <= 15 }
-                    if let match = candidates.min(by: { meters(full[$0], last) < meters(full[$1], last) }) {
-                        cursor = match
-                    } else if i + 1 < clean.count && clean[i + 1].geometry.count < 2 {
-                        throw AdapterError.invalidStep(i, "分段终点无法与苹果总路线对齐。")
+                    let matches = positions(last).filter { $0.along >= minimumAlong - 2 }
+                    if let match = matches.min(by: { $0.offset < $1.offset }),
+                       matches.allSatisfy({ abs($0.along - match.along) <= 25 }) {
+                        minimumAlong = max(minimumAlong, match.along)
                     }
                 }
                 continue
             }
-            // An empty step has no trustworthy maneuver anchor; report it rather than guess.
             guard let anchor = step.geometry.first else {
                 throw AdapterError.invalidStep(i, "缺少几何锚点。")
             }
-            let nextAnchor = i + 1 < clean.count ? clean[i + 1].geometry.first : full.last
-            guard let nextAnchor else { throw AdapterError.invalidStep(i, "缺少下一分段锚点。") }
-            let starts = (cursor..<full.count).filter { meters(full[$0], anchor) <= 15 }
-            // Prefer the closest anchor near the previous boundary. A large gap is not safe.
-            guard let start = starts.min(by: { meters(full[$0], anchor) < meters(full[$1], anchor) }),
-                  start < full.count - 1,
-                  meters(full[cursor], full[start]) <= 25 else {
+            guard i == 0 || output.last?.geometry.last != nil,
+                  i + 1 == clean.count || clean[i + 1].geometry.count >= 2,
+                  let previous = i == 0 ? full.first : output.last?.geometry.last,
+                  let following = i + 1 == clean.count ? full.last : clean[i + 1].geometry.first else {
+                throw AdapterError.invalidStep(i, "缺少可信的相邻分段边界。")
+            }
+            let starts = positions(previous).filter { $0.along >= minimumAlong - 2 }
+            let ends = positions(following)
+            let anchors = positions(anchor)
+            guard !starts.isEmpty else {
                 throw AdapterError.invalidStep(i, "起点无法与苹果总路线对齐。")
             }
-            var traveled = 0.0
-            var best: (index: Int, score: Double)?
             let tolerance = max(20, step.distance * 0.2)
-            for end in (start + 1)..<full.count {
-                traveled += meters(full[end - 1], full[end])
-                if traveled > step.distance + tolerance { break }
-                let separation = meters(full[end], nextAnchor)
-                if separation <= 15, abs(traveled - step.distance) <= tolerance {
-                    let score = separation + abs(traveled - step.distance)
-                    if best == nil || score < best!.score { best = (end, score) }
+            var candidates: [(start: Position, end: Position, score: Double)] = []
+            for s in starts {
+                for e in ends where e.along > s.along {
+                    let distanceError = abs(e.along - s.along - step.distance)
+                    guard distanceError <= tolerance,
+                          let evidence = anchors.filter({ $0.along >= s.along - 15 && $0.along <= e.along + 15 })
+                            .min(by: { $0.offset < $1.offset }) else { continue }
+                    candidates.append((s, e, s.offset + e.offset + evidence.offset + distanceError))
                 }
             }
-            guard let end = best?.index else {
+            guard let best = candidates.min(by: { $0.score < $1.score }),
+                  !candidates.contains(where: {
+                      $0.score <= best.score + 3 &&
+                      (abs($0.start.along - best.start.along) > 25 || abs($0.end.along - best.end.along) > 25)
+                  }) else {
                 throw AdapterError.invalidStep(i, "无法从苹果总路线恢复完整分段。")
             }
-            let recovered = Array(full[start...end])
-            guard length(recovered) > 0 else { throw AdapterError.invalidStep(i, "分段长度为零。") }
+            var recovered = [best.start.point]
+            if best.start.edge < best.end.edge {
+                recovered.append(contentsOf: full[(best.start.edge + 1)...best.end.edge])
+            }
+            recovered.append(best.end.point)
+            recovered = deduplicate(recovered)
+            guard recovered.count >= 2, length(recovered) > 0 else {
+                throw AdapterError.invalidStep(i, "分段长度为零。")
+            }
             output.append(Segment(geometry: recovered, distance: step.distance, instruction: step.instruction))
-            cursor = end
+            minimumAlong = best.end.along
         }
         return output
     }
