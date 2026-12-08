@@ -19,7 +19,7 @@ struct MapKitFerrostarApp: App {
 final class CompatibilityModel: ObservableObject {
     let location: CoreLocationProvider
     let core: FerrostarCore
-    @Published var fix: UserLocation?
+    @Published var fix: FerrostarCoreFFI.UserLocation?
     @Published var state: NavigationState?
     @Published var activeRoute: Route?
     @Published var preview: Route?
