@@ -12,6 +12,7 @@ struct AppleRouteProvider: CustomRouteProvider {
         case appleRequestFailed(String)
         case conversionFailed(Int, String)
         case invalidStep(Int, String)
+        case originMismatch(Int)
         var errorDescription: String? {
             switch self {
             case .unsupportedWaypoints: "本次兼容性测试仅支持单一目的地。"
@@ -19,6 +20,7 @@ struct AppleRouteProvider: CustomRouteProvider {
             case .noRoute: "苹果地图返回了 0 条驾车路线。"
             case let .appleRequestFailed(detail): "苹果算路请求失败：\(detail)"
             case let .conversionFailed(count, detail): "苹果已返回 \(count) 条路线，但转换失败：\(detail)"
+            case let .originMismatch(meters): "苹果路线起点与当前位置相差约 \(meters) 米。"
             case let .invalidStep(index, detail): "第 \(index + 1) 个路线分段：\(detail)"
             }
         }
@@ -54,8 +56,15 @@ struct AppleRouteProvider: CustomRouteProvider {
                         distance: $0.distance, instruction: $0.instructions)
             }
             do {
-                routes.append(try Self.convert(geometry: geometry, distance: route.distance,
-                    duration: route.expectedTravelTime, segments: segments, destination: destination))
+                let converted = try Self.convert(geometry: geometry, distance: route.distance,
+                    duration: route.expectedTravelTime, segments: segments, destination: destination)
+                guard let origin = converted.geometry.first else { throw AdapterError.invalidRoute }
+                let gap = CLLocation(latitude: origin.lat, longitude: origin.lng)
+                    .distance(from: CLLocation(latitude: userLocation.coordinates.lat, longitude: userLocation.coordinates.lng))
+                guard gap <= max(100, userLocation.horizontalAccuracy * 2) else {
+                    throw AdapterError.originMismatch(Int(gap.rounded()))
+                }
+                routes.append(converted)
             } catch {
                 let positive = segments.filter { $0.distance > 0 }
                 let short = positive.filter { $0.geometry.count < 2 }.count
