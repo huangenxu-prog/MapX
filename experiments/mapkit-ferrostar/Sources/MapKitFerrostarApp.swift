@@ -17,44 +17,137 @@ struct MapKitFerrostarApp: App {
 // Use the location of the actual native map, not an independent GPS feed
 // that may use a different coordinate reference in mainland China.
 // No hard-coded China offset or invented coordinate conversion.
-final class MapKitLocationProvider: NSObject, LocationProviding {
+final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManagerDelegate {
     weak var delegate: LocationManagingDelegate?
     private let permission = CLLocationManager()
     private weak var map: MKMapView?
     private var updating = false
+    private var rawFix: CLLocation?
+    private var mapFix: CLLocation?
+    private var mapCoordinate: CLLocationCoordinate2D?
+    private var mapError: String?
     @Published private(set) var lastLocation: FerrostarCoreFFI.UserLocation?
     var lastHeading: Heading? { nil }
     var authorizationStatus: CLAuthorizationStatus { permission.authorizationStatus }
 
+    override init() {
+        super.init()
+        permission.delegate = self
+        permission.activityType = .automotiveNavigation
+        permission.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        permission.distanceFilter = kCLDistanceFilterNone
+        permission.pausesLocationUpdatesAutomatically = false
+    }
+
     func attach(_ map: MKMapView) {
         self.map = map
-        map.showsUserLocation = true
+        synchronizeAuthorization()
     }
 
     func startUpdating() {
         updating = true
-        if authorizationStatus == .notDetermined {
-            permission.requestWhenInUseAuthorization()
+        synchronizeAuthorization()
+        refreshMapFix()
+    }
+
+    func stopUpdating() {
+        updating = false
+        permission.stopUpdatingLocation()
+    }
+
+    private func synchronizeAuthorization() {
+        switch authorizationStatus {
+        case .notDetermined:
+            if updating { permission.requestWhenInUseAuthorization() }
+        case .authorizedAlways, .authorizedWhenInUse:
+            map?.showsUserLocation = true
+            if updating { permission.startUpdatingLocation() }
+        case .denied, .restricted:
+            permission.stopUpdatingLocation()
+            map?.showsUserLocation = false
+            lastLocation = nil
+            rawFix = nil
+            mapFix = nil
+            mapCoordinate = nil
+        @unknown default:
+            break
         }
-        map?.showsUserLocation = true
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        synchronizeAuthorization()
+        refreshMapFix()
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        // Independent GPS is diagnostic only. Never silently mix coordinate bases.
+        if let latest = locations.last { rawFix = latest }
+        refreshMapFix()
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        mapError = "Core Location: " + error.localizedDescription
+    }
+
+    func recordMapError(_ error: Error) {
+        mapError = "MapKit: " + error.localizedDescription
+    }
+
+    func refreshMapFix() {
         if let user = map?.userLocation { accept(user) }
     }
 
-    func stopUpdating() { updating = false }
-
     func accept(_ user: MKUserLocation) {
-        guard updating, let fix = user.location,
-              CLLocationCoordinate2DIsValid(user.coordinate),
+        guard updating, let fix = user.location else { return }
+        mapFix = fix
+        mapCoordinate = user.coordinate
+        guard CLLocationCoordinate2DIsValid(user.coordinate),
               fix.horizontalAccuracy >= 0, fix.horizontalAccuracy <= 100,
-              abs(fix.timestamp.timeIntervalSinceNow) <= 20 else { return }
+              abs(fix.timestamp.timeIntervalSinceNow) <= 60 else { return }
         let raw = fix.userLocation
         let mapped = FerrostarCoreFFI.UserLocation(
             coordinates: GeographicCoordinate(cl: user.coordinate),
             horizontalAccuracy: raw.horizontalAccuracy,
             courseOverGround: raw.courseOverGround, timestamp: raw.timestamp, speed: raw.speed)
         if lastLocation == mapped { return }
+        mapError = nil
         lastLocation = mapped
         delegate?.locationManager(self, didUpdateLocations: [mapped])
+    }
+
+    func usableFix(maxAge: TimeInterval, maxAccuracy: Double) -> FerrostarCoreFFI.UserLocation? {
+        guard authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse,
+              let fix = lastLocation, fix.horizontalAccuracy >= 0,
+              fix.horizontalAccuracy <= maxAccuracy,
+              abs(fix.timestamp.timeIntervalSinceNow) <= maxAge else { return nil }
+        return fix
+    }
+
+    var diagnostic: String {
+        let auth: String
+        switch authorizationStatus {
+        case .authorizedAlways, .authorizedWhenInUse:
+            auth = permission.accuracyAuthorization == .fullAccuracy ? "已授权精准定位" : "仅模糊定位"
+        case .denied: auth = "定位权限被拒绝"
+        case .restricted: auth = "定位权限受限"
+        case .notDetermined: auth = "尚未授权"
+        @unknown default: auth = "未知权限"
+        }
+        func describe(_ fix: CLLocation?) -> String {
+            guard let fix else { return "无定位数据" }
+            return String(format: "精度 %.0f 米，%.0f 秒前", fix.horizontalAccuracy,
+                          abs(fix.timestamp.timeIntervalSinceNow))
+        }
+        var lines = [auth, "地图：" + describe(mapFix), "GPS：" + describe(rawFix)]
+        if let mapCoordinate, CLLocationCoordinate2DIsValid(mapCoordinate),
+           let mapFix, let rawFix, abs(mapFix.timestamp.timeIntervalSince(rawFix.timestamp)) <= 10,
+           mapFix.horizontalAccuracy >= 0, rawFix.horizontalAccuracy >= 0 {
+            let delta = CLLocation(latitude: mapCoordinate.latitude, longitude: mapCoordinate.longitude)
+                .distance(from: rawFix)
+            lines.append(String(format: "地图与GPS坐标差：%.0f 米", delta))
+        }
+        if let mapError { lines.append(mapError) }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -114,9 +207,18 @@ final class CompatibilityModel: ObservableObject {
     }
 
     var usableFix: FerrostarCoreFFI.UserLocation? {
-        guard let fix = location.lastLocation, fix.horizontalAccuracy >= 0, fix.horizontalAccuracy <= 50,
-              abs(fix.timestamp.timeIntervalSinceNow) <= 15 else { return nil }
-        return fix
+        location.usableFix(maxAge: 60, maxAccuracy: 100)
+    }
+
+    private func waitForMapFix(maxAge: TimeInterval, maxAccuracy: Double) async -> FerrostarCoreFFI.UserLocation? {
+        location.startUpdating()
+        for _ in 0..<40 {
+            location.refreshMapFix()
+            if let fix = location.usableFix(maxAge: maxAge, maxAccuracy: maxAccuracy) { return fix }
+            if location.authorizationStatus == .denied || location.authorizationStatus == .restricted { break }
+            do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return nil }
+        }
+        return nil
     }
 
     func search(_ query: String) async {
@@ -142,13 +244,13 @@ final class CompatibilityModel: ObservableObject {
 
     func plan(to item: MKMapItem) async {
         guard !busy, !navigating else { return }
-        guard let fix = usableFix else {
-            error = "尚未获得新鲜、准确的苹果地图定位，请检查位置权限或稍后重试。"
-            return
-        }
         busy = true
         defer { busy = false }
         error = nil
+        guard let fix = await waitForMapFix(maxAge: 60, maxAccuracy: 100) else {
+            error = "无法获取有效地图定位。\n" + location.diagnostic
+            return
+        }
         preview = nil
         destination = item
         results = []
@@ -163,10 +265,13 @@ final class CompatibilityModel: ObservableObject {
         }
     }
 
-    func start() {
-        guard let preview else { return }
-        guard let fix = usableFix, let origin = preview.geometry.first else {
-            error = "定位已过期，请重新规划路线。"
+    func start() async {
+        guard !busy, let preview else { return }
+        busy = true
+        defer { busy = false }
+        guard let fix = await waitForMapFix(maxAge: 15, maxAccuracy: 50),
+              let origin = preview.geometry.first else {
+            error = "暂不满足导航定位精度要求。\n" + location.diagnostic
             return
         }
         let gap = CLLocation(latitude: fix.coordinates.lat, longitude: fix.coordinates.lng)
@@ -246,7 +351,7 @@ struct CompatibilityView: View {
                         }
                         Spacer()
                         Button("取消") { model.stop() }
-                        Button("开始导航") { model.start() }.buttonStyle(.borderedProminent)
+                        Button("开始导航") { Task { await model.start() } }.buttonStyle(.borderedProminent).disabled(model.busy)
                     }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
                 } else if model.busy {
                     ProgressView("正在请求苹果地图…").padding().background(.regularMaterial)
@@ -411,6 +516,10 @@ struct NativeMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, didUpdate userLocation: MKUserLocation) {
             provider.accept(userLocation)
+        }
+
+        func mapView(_ mapView: MKMapView, didFailToLocateUserWithError error: Error) {
+            provider.recordMapError(error)
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
