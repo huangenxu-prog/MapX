@@ -1,0 +1,53 @@
+name: MapXTianditu
+options:
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  Ferrostar:
+    path: upstream
+targets:
+  MapXTianditu:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    dependencies:
+      - package: Ferrostar
+        product: FerrostarCore
+      - package: Ferrostar
+        product: FerrostarMapLibreUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.huangenxu.mapx.tianditu
+        SWIFT_VERSION: "5.0"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: MapX 天地图
+        NSLocationWhenInUseUsageDescription: 使用定位显示当前位置、规划路线和导航。
+        UILaunchScreen: {}
+  AdapterTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: MapXTianditu
+      - package: Ferrostar
+        product: FerrostarCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.huangenxu.mapx.tianditu.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+schemes:
+  MapXTianditu:
+    build:
+      targets:
+        MapXTianditu: all
+        AdapterTests: [test]
+    test:
+      config: Debug
+      targets: [AdapterTests]
