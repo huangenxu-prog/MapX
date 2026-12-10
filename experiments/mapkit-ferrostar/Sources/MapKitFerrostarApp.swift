@@ -20,6 +20,7 @@ struct MapKitFerrostarApp: App {
 final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManagerDelegate {
     weak var delegate: LocationManagingDelegate?
     private let permission = CLLocationManager()
+    private let oneShot = CLLocationManager()
     private weak var map: MKMapView?
     private var updating = false
     private var rawFix: CLLocation?
@@ -37,6 +38,8 @@ final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManag
         permission.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         permission.distanceFilter = kCLDistanceFilterNone
         permission.pausesLocationUpdatesAutomatically = false
+        oneShot.delegate = self
+        oneShot.desiredAccuracy = kCLLocationAccuracyBest
     }
 
     func attach(_ map: MKMapView) {
@@ -53,6 +56,24 @@ final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManag
     func stopUpdating() {
         updating = false
         permission.stopUpdatingLocation()
+        oneShot.stopUpdatingLocation()
+    }
+
+    // A cached callback is not a fresh fix. Restart the native providers once
+    // per explicit acquisition attempt, and ask Core Location for a one-shot fix
+    // using a separate manager so continuous updates cannot cancel the request.
+    func reacquire() {
+        guard updating, authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse else { return }
+        permission.stopUpdatingLocation()
+        permission.startUpdatingLocation()
+        oneShot.stopUpdatingLocation()
+        oneShot.requestLocation()
+        if let map {
+            let tracking = map.userTrackingMode
+            map.showsUserLocation = false
+            map.showsUserLocation = true
+            if tracking != .none { map.setUserTrackingMode(tracking, animated: false) }
+        }
     }
 
     private func synchronizeAuthorization() {
@@ -64,6 +85,7 @@ final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManag
             if updating { permission.startUpdatingLocation() }
         case .denied, .restricted:
             permission.stopUpdatingLocation()
+            oneShot.stopUpdatingLocation()
             map?.showsUserLocation = false
             lastLocation = nil
             rawFix = nil
@@ -75,13 +97,15 @@ final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManag
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard manager === permission else { return }
         synchronizeAuthorization()
         refreshMapFix()
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         // Independent GPS is diagnostic only. Never silently mix coordinate bases.
-        if let latest = locations.last { rawFix = latest }
+        if let latest = locations.max(by: { $0.timestamp < $1.timestamp }),
+           rawFix == nil || latest.timestamp >= rawFix!.timestamp { rawFix = latest }
         refreshMapFix()
     }
 
@@ -99,6 +123,7 @@ final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManag
 
     func accept(_ user: MKUserLocation) {
         guard updating, let fix = user.location else { return }
+        if let previous = mapFix, fix.timestamp < previous.timestamp { return }
         mapFix = fix
         mapCoordinate = user.coordinate
         guard CLLocationCoordinate2DIsValid(user.coordinate),
@@ -112,7 +137,9 @@ final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManag
         if lastLocation == mapped { return }
         mapError = nil
         lastLocation = mapped
-        delegate?.locationManager(self, didUpdateLocations: [mapped])
+        if abs(mapped.timestamp.timeIntervalSinceNow) <= 15, mapped.horizontalAccuracy <= 50 {
+            delegate?.locationManager(self, didUpdateLocations: [mapped])
+        }
     }
 
     func usableFix(maxAge: TimeInterval, maxAccuracy: Double) -> FerrostarCoreFFI.UserLocation? {
@@ -121,6 +148,20 @@ final class MapKitLocationProvider: NSObject, LocationProviding, CLLocationManag
               fix.horizontalAccuracy <= maxAccuracy,
               abs(fix.timestamp.timeIntervalSinceNow) <= maxAge else { return nil }
         return fix
+    }
+
+    // A recent cached MAP fix is acceptable only for a clearly labeled route
+    // preview. It must never be published as live navigation input.
+    func cachedPreviewFix() -> FerrostarCoreFFI.UserLocation? {
+        guard authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse,
+              let fix = mapFix, let coordinate = mapCoordinate,
+              CLLocationCoordinate2DIsValid(coordinate),
+              fix.horizontalAccuracy >= 0, fix.horizontalAccuracy <= 100,
+              abs(fix.timestamp.timeIntervalSinceNow) <= 1800 else { return nil }
+        let value = fix.userLocation
+        return FerrostarCoreFFI.UserLocation(coordinates: GeographicCoordinate(cl: coordinate),
+            horizontalAccuracy: value.horizontalAccuracy, courseOverGround: nil,
+            timestamp: value.timestamp, speed: nil)
     }
 
     var diagnostic: String {
@@ -161,6 +202,7 @@ final class CompatibilityModel: ObservableObject {
     @Published var state: NavigationState?
     @Published var activeRoute: Route?
     @Published var preview: Route?
+    @Published var previewCacheAge: Int?
     @Published var results: [MKMapItem] = []
     @Published var destination: MKMapItem?
     @Published var error: String?
@@ -212,10 +254,15 @@ final class CompatibilityModel: ObservableObject {
 
     private func waitForMapFix(maxAge: TimeInterval, maxAccuracy: Double) async -> FerrostarCoreFFI.UserLocation? {
         location.startUpdating()
-        for _ in 0..<40 {
+        for attempt in 0..<60 {
             location.refreshMapFix()
             if let fix = location.usableFix(maxAge: maxAge, maxAccuracy: maxAccuracy) { return fix }
             if location.authorizationStatus == .denied || location.authorizationStatus == .restricted { break }
+            if attempt == 0 || (attempt == 8 && location.authorizationStatus != .notDetermined) {
+                if attempt == 0 { location.reacquire() }
+                // If permission was granted during the wait, restart once now.
+                else if location.cachedPreviewFix() == nil { location.reacquire() }
+            }
             do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return nil }
         }
         return nil
@@ -247,11 +294,16 @@ final class CompatibilityModel: ObservableObject {
         busy = true
         defer { busy = false }
         error = nil
-        guard let fix = await waitForMapFix(maxAge: 60, maxAccuracy: 100) else {
+        preview = nil
+        previewCacheAge = nil
+        let fresh = await waitForMapFix(maxAge: 60, maxAccuracy: 100)
+        guard let fix = fresh ?? location.cachedPreviewFix() else {
             error = "无法获取有效地图定位。\n" + location.diagnostic
             return
         }
-        preview = nil
+        if fresh == nil {
+            previewCacheAge = max(1, Int(ceil(abs(fix.timestamp.timeIntervalSinceNow) / 60)))
+        }
         destination = item
         results = []
         do {
@@ -283,6 +335,7 @@ final class CompatibilityModel: ObservableObject {
         do {
             try core.startNavigation(route: preview, userLocation: fix)
             self.preview = nil
+            self.previewCacheAge = nil
         } catch { self.error = "Ferrostar 启动失败：\(error.localizedDescription)" }
     }
 
@@ -291,6 +344,7 @@ final class CompatibilityModel: ObservableObject {
         state = nil
         activeRoute = nil
         preview = nil
+        previewCacheAge = nil
         destination = nil
         location.startUpdating()
     }
@@ -330,7 +384,7 @@ struct CompatibilityView: View {
                             .disabled(model.busy)
                     }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
-                Text("MapKit × Ferrostar 0.61.0 · 兼容性测试")
+                Text("MapKit × Ferrostar 0.61.0 · 定位刷新测试")
                     .font(.caption2).padding(5).background(.regularMaterial, in: Capsule())
             }.padding(.horizontal)
         }
@@ -348,6 +402,10 @@ struct CompatibilityView: View {
                             Text(String(format: "%.1f km · %.0f 分钟", route.distance / 1000,
                                         route.steps.reduce(0) { $0 + $1.duration } / 60))
                                 .font(.subheadline)
+                            if let minutes = model.previewCacheAge {
+                                Text("上次定位 · \(minutes) 分钟前，仅供路线预览")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
                         }
                         Spacer()
                         Button("取消") { model.stop() }
