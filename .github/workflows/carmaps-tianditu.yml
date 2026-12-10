@@ -1,0 +1,89 @@
+name: CarMaps Tianditu experiment
+on:
+  push:
+    branches: ['experiment/carmaps-tianditu']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout unmodified upstream
+        uses: actions/checkout@v4
+        with:
+          repository: Sismo2003/CarMaps
+          ref: 219e8e554bc9a16e9864dadd2cd8da723936e56c
+          path: upstream
+          persist-credentials: false
+      - name: Apply Tianditu integration
+        run: python3 experiments/carmaps-tianditu/apply.py upstream
+      - name: Generate original Xcode project
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned native iPhone app
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          xcodebuild -project CarMaps.xcodeproj -scheme CarMaps \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/CarMapsDevice" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build \
+            2>&1 | tee "$RUNNER_TEMP/carmaps-device.log"
+          APP="$RUNNER_TEMP/CarMapsDevice/Build/Products/Release-iphoneos/CarMaps.app"
+          test -d "$APP"
+          test -f "$APP/MapPacks/tianditu/style.json"
+          test -f "$APP/MapPacks/tianditu/pack.json"
+          plutil -lint "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          file "$APP/CarMaps"
+          mkdir -p "$RUNNER_TEMP/CarMapsPackage/Payload"
+          ditto "$APP" "$RUNNER_TEMP/CarMapsPackage/Payload/CarMaps.app"
+          (cd "$RUNNER_TEMP/CarMapsPackage" && zip -qry "$GITHUB_WORKSPACE/CarMaps-Tianditu-unsigned.ipa" Payload)
+          unzip -tq "$GITHUB_WORKSPACE/CarMaps-Tianditu-unsigned.ipa"
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarMaps-Tianditu-unsigned
+          path: CarMaps-Tianditu-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload device build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarMaps-device-build-log
+          path: ${{ runner.temp }}/carmaps-device.log
+          if-no-files-found: ignore
+          retention-days: 14
+  core-tests:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Sismo2003/CarMaps
+          ref: 219e8e554bc9a16e9864dadd2cd8da723936e56c
+          path: upstream
+          persist-credentials: false
+      - name: Apply Tianditu integration
+        run: python3 experiments/carmaps-tianditu/apply.py upstream
+          git diff -- Packages/CarMapsKit/Sources/CarMapsKit/Routing/OSRMClient.swift
+      - name: Run upstream core tests and validate map packs
+        working-directory: upstream
+        run: |
+          ./scripts/test-kit.sh
+          make validate-packs
