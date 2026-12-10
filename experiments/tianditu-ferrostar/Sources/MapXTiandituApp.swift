@@ -18,6 +18,7 @@ struct SetupView: View {
     @State private var key = ""
     @State private var style: URL?
     @State private var error = ""
+    @State private var didTryBundledKey = false
     var body: some View {
         if let style {
             NavigationScreen(key: key, style: style)
@@ -33,6 +34,19 @@ struct SetupView: View {
                         catch { self.error = "无法初始化地图样式。" }
                     }.disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if !error.isEmpty { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .task {
+                guard !didTryBundledKey else { return }
+                didTryBundledKey = true
+                guard let bundled = Bundle.main.object(forInfoDictionaryKey: "MapXTiandituKey") as? String else { return }
+                let value = bundled.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { return }
+                do {
+                    key = value
+                    style = try Self.makeStyle(key: value)
+                } catch {
+                    self.error = "内置配置读取失败，请检查天地图 Key。"
                 }
             }
         }
